@@ -1,4 +1,9 @@
 import argparse
+import sys
+
+from .agent_loop import AgentLoop
+from .config import ConfigError, Settings
+from .model_client import ModelError, OpenAICompatibleClient
 
 
 def main() -> int:
@@ -9,7 +14,22 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     chat = subparsers.add_parser("chat", help="与小凯对话")
     chat.add_argument("text", help="输入消息")
-    parser.parse_args()
+    args = parser.parse_args()
 
-    print("您好，供应商A，我是您的管理系统小凯。")
+    if not args.text.strip():
+        parser.error("输入消息不能为空")
+
+    try:
+        settings = Settings.from_env()
+        model = OpenAICompatibleClient(
+            model=settings.model,
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+        )
+        answer = AgentLoop(model).run(args.text)
+    except (ConfigError, ModelError) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+    print(answer)
     return 0
