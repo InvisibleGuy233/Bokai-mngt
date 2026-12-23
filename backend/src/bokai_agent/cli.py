@@ -4,6 +4,7 @@ import sys
 from .agent_loop import AgentLoop
 from .config import ConfigError, Settings
 from .model_client import ModelError, OpenAICompatibleClient
+from .run_log import LogWriteError, RunLogger
 
 
 def main() -> int:
@@ -19,16 +20,21 @@ def main() -> int:
     if not args.text.strip():
         parser.error("输入消息不能为空")
 
+    logger = None
     try:
         settings = Settings.from_env()
+        logger = RunLogger(api_key=settings.api_key)
         model = OpenAICompatibleClient(
             model=settings.model,
             base_url=settings.base_url,
             api_key=settings.api_key,
+            sink=logger,
         )
-        answer = AgentLoop(model).run(args.text)
-    except (ConfigError, ModelError) as error:
+        answer = AgentLoop(model, sink=logger).run(args.text)
+    except (ConfigError, ModelError, LogWriteError) as error:
         print(error, file=sys.stderr)
+        if logger is not None:
+            print(f"日志目录 {logger.run_dir}", file=sys.stderr)
         return 1
 
     print(answer)

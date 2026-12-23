@@ -32,6 +32,7 @@ def test_help(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "usage: agent-loop" in result.stdout
     assert "chat" in result.stdout
+    assert not (tmp_path / "runs").exists()
 
 
 @pytest.fixture(params=[200, 401])
@@ -44,7 +45,23 @@ def mock_model_server(request, tmp_path):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body, self.headers["Authorization"]))
             data = {
-                "choices": [{"message": {"content": "这是真实接口返回的测试答复。"}}]
+                "id": "response-test-id",
+                "model": "mock-model-returned",
+                "choices": [{
+                    "message": {
+                        "content": "这是真实接口返回的测试答复。",
+                        "reasoning_content": "测试推理内容",
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 6,
+                    "total_tokens": 11,
+                    "completion_tokens_details": {"reasoning_tokens": 2},
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                },
+                "provider_detail": "完整响应额外字段",
             } if status == 200 else {"error": "secret: local-test-key"}
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -86,14 +103,68 @@ def test_chat(tmp_path, mock_model_server):
             "stream": False,
         }, "Bearer local-test-key"),
     ]
+    # Log T01 / AC01, AC02 and T02 / AC03: the two files record the real execution.
+    run_dir, = (tmp_path / "runs").iterdir()
+    events_path = run_dir / "events.jsonl"
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    summary = (run_dir / "run.log").read_text(encoding="utf-8")
+    assert events[0]["user_input"] == "你好，你是谁？"
+    assert events[1]["body"] == requests[0][1]
+    assert events[2]["status_code"] == status
+    assert events[1]["method"] == "POST"
+    assert events[1]["url"].endswith("/v1/chat/completions")
+    assert events[1]["timeout_s"] == 120
+    assert events[2]["duration_ms"] >= 0
+    assert "mock-model" in summary
+    assert "POST" in summary
+    assert "/v1/chat/completions" in summary
+    assert "消息数=1" in summary
+    assert "超时=120" in summary
+    assert "请求耗时=" in summary
+    assert "你好，你是谁？" in summary
+    assert "local-test-key" not in events_path.read_text(encoding="utf-8")
+    assert "local-test-key" not in summary
     if status == 200:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "这是真实接口返回的测试答复。\n"
+        assert result.stderr == ""
+        assert [e["type"] for e in events] == [
+            "run.started", "model.request", "model.response", "run.completed"
+        ]
+        assert events[2]["raw"]["provider_detail"] == "完整响应额外字段"
+        assert events[2]["raw"]["usage"]["total_tokens"] == 11
+        assert events[-1]["answer"] == "这是真实接口返回的测试答复。"
+        assert "完整响应额外字段" not in summary
+        assert "响应ID=" in summary and "response-test-id" in summary
+        assert "mock-model-returned" in summary
+        assert '结束原因="stop"' in summary
+        assert "推理Token=2" in summary
+        assert "缓存Token=3" in summary
+        assert "测试推理内容" not in summary
+        assert "合计=11" in summary
     else:
         assert result.returncode != 0
         assert result.stdout == ""
         assert "401" in result.stderr
+        assert run_dir.name in result.stderr
         assert "local-test-key" not in result.stderr
+        assert [e["type"] for e in events] == [
+            "run.started", "model.request", "model.response", "model.error", "run.failed"
+        ]
+        assert "ERROR" in summary
+
+
+# Log T03 / AC04: an invalid log root fails without sending a model request.
+def test_chat_with_blocked_log_directory(tmp_path, mock_model_server):
+    _, requests = mock_model_server
+    (tmp_path / "runs").write_text("blocked", encoding="utf-8")
+
+    result = run_cli("chat", "你好", cwd=tmp_path)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "日志" in result.stderr
+    assert requests == []
 
 
 # T04 / AC05: missing settings produce a clear error through the real CLI entrypoint.

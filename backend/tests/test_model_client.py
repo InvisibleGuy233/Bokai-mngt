@@ -3,8 +3,10 @@ import json
 import httpx
 import pytest
 
+from bokai_agent.agent_loop import AgentLoop
 from bokai_agent.config import ConfigError, Settings
 from bokai_agent.model_client import ModelError, OpenAICompatibleClient
+from bokai_agent.run_log import LogWriteError, RunLogger
 
 
 MESSAGES = [{"role": "user", "content": "你好，你是谁？"}]
@@ -183,3 +185,93 @@ def test_network_error(exception, message):
         client.generate(MESSAGES)
 
     assert "test-key" not in str(error.value)
+
+
+# T02 / AC03: errors preserve the actual request, any response, and explicit failure events.
+@pytest.mark.parametrize("failure, category", [
+    ("timeout", "timeout"),
+    ("http", "http"),
+    ("non_json", "protocol_error"),
+    ("invalid_response", "protocol_error"),
+])
+def test_failed_run_events(tmp_path, failure, category):
+    logger = RunLogger(tmp_path, api_key="test-key")
+
+    def handler(request):
+        if failure == "timeout":
+            raise httpx.ReadTimeout("test-key", request=request)
+        if failure == "http":
+            return httpx.Response(429, json={"error": "test-key"})
+        if failure == "non_json":
+            return httpx.Response(200, text="invalid test-key")
+        return httpx.Response(200, json={"choices": []})
+
+    client = OpenAICompatibleClient(
+        model="test-model",
+        base_url="https://example.test/v1",
+        api_key="test-key",
+        transport=httpx.MockTransport(handler),
+        sink=logger,
+    )
+
+    with pytest.raises(ModelError):
+        AgentLoop(client, sink=logger).run("你好")
+
+    events = [
+        json.loads(line)
+        for line in logger.events_path.read_text(encoding="utf-8").splitlines()
+    ]
+    expected = ["run.started", "model.request"]
+    if failure != "timeout":
+        expected.append("model.response")
+    expected.extend(["model.error", "run.failed"])
+    assert [event["type"] for event in events] == expected
+    assert events[-2]["category"] == category
+    if failure == "http":
+        assert events[-2]["status_code"] == 429
+        assert events[2]["raw"] == {"error": "[REDACTED]"}
+    elif failure == "non_json":
+        assert events[2]["raw_text"] == "invalid [REDACTED]"
+    assert events[-1]["status"] == "failed"
+    assert "test-key" not in logger.events_path.read_text(encoding="utf-8")
+    assert "ERROR" in logger.log_path.read_text(encoding="utf-8")
+
+
+# T03 / AC04: failure before the network request or after the HTTP response never triggers a retry.
+@pytest.mark.parametrize("event_type, expected_calls", [
+    ("model.request", 0),
+    ("model.response", 1),
+])
+def test_model_log_failure(tmp_path, event_type, expected_calls):
+    logger = RunLogger(tmp_path)
+    requests = []
+
+    class FailingSink:
+        def emit(self, name, **data):
+            if name == event_type:
+                logger.log_path.unlink()
+                logger.log_path.mkdir()
+            logger.emit(name, **data)
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=completion())
+
+    sink = FailingSink()
+    client = OpenAICompatibleClient(
+        model="test-model",
+        base_url="https://example.test/v1",
+        api_key="test-key",
+        transport=httpx.MockTransport(handler),
+        sink=sink,
+    )
+
+    with pytest.raises(LogWriteError):
+        AgentLoop(client, sink=sink).run("你好")
+
+    assert len(requests) == expected_calls
+    events = [
+        json.loads(line)
+        for line in logger.events_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert events[-1]["type"] == event_type
