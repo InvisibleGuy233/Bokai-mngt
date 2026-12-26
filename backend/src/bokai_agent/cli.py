@@ -5,6 +5,8 @@ from .agent_loop import AgentLoop
 from .config import ConfigError, Settings
 from .model_client import ModelError, OpenAICompatibleClient
 from .run_log import LogWriteError, RunLogger
+from .tools import ToolError
+from .tools.get_weather import GetWeather
 
 
 def main() -> int:
@@ -24,14 +26,16 @@ def main() -> int:
     try:
         settings = Settings.from_env()
         logger = RunLogger(api_key=settings.api_key)
+        tools = (GetWeather(),)
         model = OpenAICompatibleClient(
             model=settings.model,
             base_url=settings.base_url,
             api_key=settings.api_key,
+            tools=tuple(tool.spec for tool in tools),
             sink=logger,
         )
-        answer = AgentLoop(model, sink=logger).run(args.text)
-    except (ConfigError, ModelError, LogWriteError) as error:
+        answer = AgentLoop(model, tools=tools, sink=logger).run(args.text)
+    except (ConfigError, ModelError, LogWriteError, ToolError) as error:
         print(error, file=sys.stderr)
         if logger is not None:
             print(f"日志目录 {logger.run_dir}", file=sys.stderr)

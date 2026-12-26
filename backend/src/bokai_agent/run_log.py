@@ -113,6 +113,12 @@ def _summary(event: dict) -> str:
             f"类别={event.get('category')} HTTP={event.get('status_code')} "
             f"耗时={event.get('duration_ms', '未知')}ms 错误={_preview(event.get('message', ''))}"
         )
+    elif kind in ("tool.requested", "tool.executed"):
+        field, label = ("arguments", "参数") if kind == "tool.requested" else ("result", "结果")
+        detail = (
+            f"工具={_preview(event['name'])} call_id={_preview(event['call_id'])} "
+            f"{label}={_preview(event[field])}"
+        )
     elif kind == "run.completed":
         answer = event.get("answer", "")
         detail = (

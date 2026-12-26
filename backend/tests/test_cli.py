@@ -7,6 +7,13 @@ from threading import Thread
 import pytest
 
 
+WEATHER_CALL = {
+    "id": "call-weather-1",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"location":"温州"}'},
+}
+
+
 def run_cli(*args: str, cwd) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     for name in ("AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_API_KEY"):
@@ -37,7 +44,8 @@ def test_help(tmp_path):
 
 @pytest.fixture(params=[200, 401])
 def mock_model_server(request, tmp_path):
-    status = request.param
+    scenario = request.param
+    status = 200 if scenario == "weather" else scenario
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -63,6 +71,18 @@ def mock_model_server(request, tmp_path):
                 },
                 "provider_detail": "完整响应额外字段",
             } if status == 200 else {"error": "secret: local-test-key"}
+            if scenario == "weather":
+                if len(requests) == 1:
+                    data["choices"] = [{
+                        "message": {
+                            "content": None,
+                            "reasoning_content": "mock provider metadata",
+                            "tool_calls": [WEATHER_CALL],
+                        },
+                        "finish_reason": "tool_calls",
+                    }]
+                else:
+                    data["choices"][0]["message"]["content"] = "温州今天天气真不错！"
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -96,13 +116,15 @@ def test_chat(tmp_path, mock_model_server):
 
     result = run_cli("chat", "你好，你是谁？", cwd=tmp_path)
 
-    assert requests == [
-        ("/v1/chat/completions", {
-            "model": "mock-model",
-            "messages": [{"role": "user", "content": "你好，你是谁？"}],
-            "stream": False,
-        }, "Bearer local-test-key"),
-    ]
+    assert len(requests) == 1
+    path, body, authorization = requests[0]
+    assert path == "/v1/chat/completions"
+    assert authorization == "Bearer local-test-key"
+    assert body["model"] == "mock-model"
+    assert body["messages"] == [{"role": "user", "content": "你好，你是谁？"}]
+    assert body["stream"] is False
+    assert body["tool_choice"] == "auto"
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["get_weather"]
     # Log T01 / AC01, AC02 and T02 / AC03: the two files record the real execution.
     run_dir, = (tmp_path / "runs").iterdir()
     events_path = run_dir / "events.jsonl"
@@ -152,6 +174,56 @@ def test_chat(tmp_path, mock_model_server):
             "run.started", "model.request", "model.response", "model.error", "run.failed"
         ]
         assert "ERROR" in summary
+
+
+# Tool T01, T03 / AC01, AC02, AC04, AC05: real CLI round-trips the matched tool result.
+@pytest.mark.parametrize("mock_model_server", ["weather"], indirect=True)
+def test_chat_with_weather_tool(tmp_path, mock_model_server):
+    _, requests = mock_model_server
+
+    result = run_cli("chat", "温州天气如何", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "温州今天天气真不错！\n"
+    assert result.stderr == ""
+    first, second = (request[1] for request in requests)
+    assert first["messages"] == [{"role": "user", "content": "温州天气如何"}]
+    tool, = first["tools"]
+    assert tool["type"] == "function"
+    assert tool["function"]["name"] == "get_weather"
+    schema = tool["function"]["parameters"]
+    assert schema["required"] == ["location"]
+    assert schema["properties"]["location"]["type"] == "string"
+    assert schema["additionalProperties"] is False
+    assert second["tools"] == first["tools"]
+    assert second["messages"] == [
+        *first["messages"],
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "mock provider metadata",
+            "tool_calls": [WEATHER_CALL],
+        },
+        {"role": "tool", "tool_call_id": "call-weather-1", "content": "温州今天天气真不错"},
+    ]
+
+    run_dir, = (tmp_path / "runs").iterdir()
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["type"] for event in events] == [
+        "run.started", "model.request", "model.response", "tool.requested",
+        "tool.executed", "model.request", "model.response", "run.completed",
+    ]
+    assert events[3]["call_id"] == events[4]["call_id"] == "call-weather-1"
+    assert json.loads(events[3]["arguments"]) == {"location": "温州"}
+    assert events[4]["result"] == "温州今天天气真不错"
+    assert events[5]["body"] == second
+    summary = (run_dir / "run.log").read_text(encoding="utf-8")
+    assert 'tool.requested 工具="get_weather" call_id="call-weather-1"' in summary
+    assert 'tool.executed 工具="get_weather" call_id="call-weather-1"' in summary
+    assert "mock provider metadata" not in summary
 
 
 # Log T03 / AC04: an invalid log root fails without sending a model request.

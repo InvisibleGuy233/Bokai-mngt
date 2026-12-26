@@ -7,6 +7,7 @@ from bokai_agent.agent_loop import AgentLoop
 from bokai_agent.config import ConfigError, Settings
 from bokai_agent.model_client import ModelError, OpenAICompatibleClient
 from bokai_agent.run_log import LogWriteError, RunLogger
+from bokai_agent.tools.get_weather import GetWeather
 
 
 MESSAGES = [{"role": "user", "content": "你好，你是谁？"}]
@@ -275,3 +276,24 @@ def test_model_log_failure(tmp_path, event_type, expected_calls):
         for line in logger.events_path.read_text(encoding="utf-8").splitlines()
     ]
     assert events[-1]["type"] == event_type
+
+
+# Tool T02 / AC03: invalid tool-call envelopes fail during response parsing.
+@pytest.mark.parametrize("calls", [
+    [{"type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+    [{"id": "call-a", "type": "function", "function": {"name": "get_weather", "arguments": {}}}],
+    [{"id": "call-a", "type": "function"}, {"id": "call-b", "type": "function"}],
+])
+def test_invalid_tool_call_envelope(calls):
+    raw = completion(content=None, tool_calls=calls)
+    raw["choices"][0]["finish_reason"] = "tool_calls"
+    client = OpenAICompatibleClient(
+        model="test-model",
+        base_url="https://example.test/v1",
+        api_key="test-key",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=raw)),
+        tools=(GetWeather.spec,),
+    )
+
+    with pytest.raises(ModelError, match="工具调用"):
+        client.generate(MESSAGES)
